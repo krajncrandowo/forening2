@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GrönVäx Säljstatistik Dashboard</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <script type="module">
+        // Importerar nödvändiga Firebase-funktioner för realtidsuppdatering.
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        // Har nu onSnapshot för live-data
+        import { getFirestore, doc, addDoc, collection, query, updateDoc, increment, getDoc, getDocs, deleteDoc, onSnapshot, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- DIN FIREBASE CONFIG: Kontrollerad och inlagd från konversationen ---
+        const firebaseConfig = {
+            apiKey: "AIzaSyBPiycNCbVbcXpnNnKBUYs_WZ237xlxXwo",
+            authDomain: "forsaljningsstatistik.firebaseapp.com",
+            projectId: "forsaljningsstatistik",
+            storageBucket: "forsaljningsstatistik.firebasestorage.app",
+            messagingSenderId: "890412607488",
+            appId: "1:890412607488:web:7f355d3462118b8bdd90e5",
+            measurementId: "G-0BNDNFVEHP"
+        };
+        // -----------------------------------------------------------------------
+
+        let db, auth, currentUserId;
+        const PROFIT_PER_UNIT = 40; // Vinst per stav
+        const DUMMY_APP_ID = "gronvax-salj-prod"; // Används som databas-sökväg (Collection)
+
+        setLogLevel('debug');
+
+        /**
+         * Firebase Initialisering och Autentisering
+         */
+        async function initializeFirebase() {
+            if (!firebaseConfig.apiKey || firebaseConfig.apiKey.length < 30) {
+                document.getElementById('status-message').textContent = 'FEL: Firebase Config är ogiltig eller saknas. Kontrollera dina config-värden.';
+                return;
+            }
+
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            document.getElementById('status-message').textContent = 'Ansluter till databas...';
+
+            try {
+                // Anonym inloggning (nödvändig för Netlify och säkerhetsreglerna)
+                const userCredential = await signInAnonymously(auth);
+                currentUserId = userCredential.user.uid;
+                document.getElementById('status-message').textContent = `Ansluten till live-statistik.`;
+                document.getElementById('user-id-display').textContent = `Användar-ID (Anonym): ${currentUserId}`;
+                
+                // Starta realtidslyssnare istället för manuell hämtning
+                startRealtimeListener(); 
+            } catch (error) {
+                console.error("Fel vid inloggning/anslutning:", error);
+                document.getElementById('status-message').textContent = `FEL vid anslutning! Kontrollera Firebase Console & Säkerhetsregler. Fel: ${error.code || error.message}`;
+            }
+        }
+
+        /**
+         * Firestore Paths
+         */
+        function getSellersCollectionRef() {
+            return collection(db, `artifacts/${DUMMY_APP_ID}/public/data/sellers`);
+        }
+        function getSellerDocRef(sellerId) {
+            return doc(db, `artifacts/${DUMMY_APP_ID}/public/data/sellers/${sellerId}`);
+        }
+
+        /**
+         * Hämta data i realtid (onSnapshot)
+         */
+        function startRealtimeListener() {
+            if (!db) return;
+
+            const q = query(getSellersCollectionRef());
+            
+            // onSnapshot lyssnar kontinuerligt på ändringar
+            onSnapshot(q, (snapshot) => { 
+                const sellers = [];
+                let totalSales = 0;
+
+                snapshot.forEach((doc) => {
+                    const data = doc.data();
+                    const seller = {
+                        id: doc.id,
+                        name: data.name,
+                        totalSales: data.totalSales || 0,
+                        totalProfit: (data.totalSales || 0) * PROFIT_PER_UNIT,
+                        userId: data.userId 
+                    };
+                    sellers.push(seller);
+                    totalSales += seller.totalSales;
+                });
+
+                const totalProfit = totalSales * PROFIT_PER_UNIT;
+
+                // Uppdatera UI
+                updateDashboard(totalSales, totalProfit);
+                updateSellersList(sellers);
+                updateSalesDropdown(sellers);
+
+            }, (error) => {
+                console.error("Fel vid realtidslyssning:", error);
+                displayMessage(`FEL vid hämtning av data. Kontrollera om Firestore Security Rules tillåter läsning.`, 'error');
+            });
+        }
+
+        /**
+         * Uppdatera Dashboard UI
+         */
+        function updateDashboard(totalSales, totalProfit) {
+            document.getElementById('total-sales').textContent = totalSales.toLocaleString('sv-SE');
+            document.getElementById('total-profit').textContent = totalProfit.toLocaleString('sv-SE', { style: 'currency', currency: 'SEK' });
+        }
+
+        /**
+         * Uppdatera Säljarlista UI
+         */
+        function updateSellersList(sellers) {
+            const listContainer = document.getElementById('sellers-list');
+            listContainer.innerHTML = '';
+            
+            // Sortera efter högsta försäljning
+            sellers.sort((a, b) => b.totalSales - a.totalSales);
+
+            sellers.forEach((seller, index) => {
+                const li = document.createElement('li');
+                li.className = 'flex justify-between items-center p-3 bg-white border-b border-gray-100 last:border-b-0 hover:bg-green-50/50 transition duration-150 rounded-lg group';
+                li.innerHTML = `
+                    <div class="flex items-center space-x-3">
+                        <span class="font-bold text-lg w-6 text-center text-gray-400">${index + 1}.</span>
+                        <div>
+                            <p class="font-semibold text-gray-800">${seller.name}</p>
+                            <p class="text-sm text-gray-500">ID: ${seller.id.substring(0, 8)}...</p>
+                        </div>
+                    </div>
+                    <div class="flex items-center space-x-4">
+                        <div class="text-right">
+                            <p class="font-bold text-green-700">${(seller.totalSales || 0).toLocaleString('sv-SE')} st</p>
+                            <p class="text-sm text-gray-600">${((seller.totalSales || 0) * PROFIT_PER_UNIT).toLocaleString('sv-SE', { style: 'currency', currency: 'SEK' })}</p>
+                        </div>
+                        <!-- Raderingsknapp: använder data-attribut istället för onclick -->
+                        <button data-seller-id="${seller.id}" data-seller-name="${seller.name}"
+                                class="delete-btn text-gray-400 hover:text-red-600 opacity-100 transition duration-150 p-2 rounded-full hover:bg-red-50" 
+                                title="Ta bort ${seller.name}">
+                            <i class="fa-solid fa-xmark"></i>
+                        </button>
+                    </div>
+                `;
+                listContainer.appendChild(li);
+            });
+            
+            if (sellers.length === 0) {
+                 listContainer.innerHTML = '<p class="text-center text-gray-500 py-8 italic">Inga säljare registrerade ännu.</p>';
+            }
+
+            // --- Koppla händelselyssnare till de nya knapparna ---
+            document.querySelectorAll('.delete-btn').forEach(button => {
+                button.addEventListener('click', () => {
+                    const sellerId = button.getAttribute('data-seller-id');
+                    const sellerName = button.getAttribute('data-seller-name');
+                    deleteSeller(sellerId, sellerName);
+                });
+            });
+            // --------------------------------------------------------------
+        }
+
+        /**
+         * Uppdatera Dropdown-menyn i Säljformuläret
+         */
+        function updateSalesDropdown(sellers) {
+            const select = document.getElementById('seller-id-select');
+            select.innerHTML = '<option value="" disabled selected>Välj säljare</option>'; // Återställ
+            
+            sellers.sort((a, b) => a.name.localeCompare(b.name));
+
+            sellers.forEach(seller => {
+                const option = document.createElement('option');
+                option.value = seller.id;
+                option.textContent = seller.name;
+                select.appendChild(option);
+            });
+        }
+        
+        /**
+         * Funktion för att ta bort en säljare
+         */
+        const deleteSeller = async (sellerId, sellerName) => {
+            if (!confirm(`Är du säker på att du vill ta bort säljaren "${sellerName}"? All försäljningsdata raderas permanent.`)) {
+                return;
+            }
+            
+            try {
+                await deleteDoc(getSellerDocRef(sellerId));
+                displayMessage(`Säljaren "${sellerName}" borttagen! (Uppdateras live)`, 'success');
+            } catch (error) {
+                console.error("Fel vid borttagning av säljare:", error);
+                displayMessage(`FEL: Kunde inte ta bort säljare. Kontrollera behörigheter. Fel: ${error.message}`, 'error');
+            }
+        };
+
+
+        /**
+         * Huvudfunktion för att registrera (lägga till eller ta bort) försäljning
+         * @param {string} type - 'add' eller 'remove'
+         */
+        const handleSaleRegistration = async (type) => {
+            const sellerId = document.getElementById('seller-id-select').value;
+            const unitsInput = document.getElementById('sale-units-input');
+            let units = parseInt(unitsInput.value, 10);
+
+            if (!sellerId || isNaN(units) || units <= 0) {
+                displayMessage('Välj säljare och ange ett giltigt antal stavar.', 'error');
+                return;
+            }
+
+            let change = units;
+            let actionText = `${units} stavar registrerade för säljaren!`;
+
+            if (type === 'remove') {
+                // Konvertera till negativt för att dekrementera
+                change = -units;
+                actionText = `${units} stavar borttagna för säljaren!`;
+            }
+
+            try {
+                const sellerRef = getSellerDocRef(sellerId);
+                const docSnap = await getDoc(sellerRef);
+
+                if (docSnap.exists()) {
+                     // Använd increment med positivt eller negativt tal
+                    await updateDoc(sellerRef, {
+                        totalSales: increment(change),
+                        lastSaleAt: new Date().toISOString()
+                    });
+
+                    // Rensa fälten efter lyckad operation
+                    unitsInput.value = '';
+                    document.getElementById('seller-id-select').value = ""; 
+                    displayMessage(`${actionText} (Uppdateras live)`, 'success');
+
+                } else {
+                    displayMessage('Fel: Säljaren hittades inte i databasen.', 'error');
+                }
+
+            } catch (error) {
+                console.error("Fel vid registrering av försäljning:", error);
+                displayMessage(`FEL: Kunde inte ${type === 'add' ? 'lägga till' : 'ta bort'} sälj. Kontrollera behörigheter. Fel: ${error.message}`, 'error');
+            }
+        };
+        
+        /**
+         * Lägg till händelselyssnare efter DOM-laddning
+         */
+        document.addEventListener('DOMContentLoaded', () => {
+            // OBS: Vi kopplar inte längre lyssnaren till form-submit, utan direkt till knapparna.
+            const addBtn = document.getElementById('add-sale-btn');
+            const removeBtn = document.getElementById('remove-sale-btn');
+
+            if(addBtn) {
+                addBtn.addEventListener('click', (e) => {
+                    e.preventDefault(); // Förhindra formulär-submit
+                    handleSaleRegistration('add');
+                });
+            }
+             if(removeBtn) {
+                removeBtn.addEventListener('click', (e) => {
+                    e.preventDefault(); // Förhindra formulär-submit
+                    handleSaleRegistration('remove');
+                });
+            }
+        });
+
+
+        /**
+         * Lägg till ny säljare
+         */
+        document.getElementById('add-seller-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const nameInput = document.getElementById('seller-name-input');
+            const sellerName = nameInput.value.trim();
+
+            if (!sellerName || !currentUserId) return;
+
+            try {
+                await addDoc(getSellersCollectionRef(), {
+                    name: sellerName,
+                    totalSales: 0,
+                    userId: currentUserId, // Loggar vem som skapade säljaren
+                    createdAt: new Date().toISOString()
+                });
+                nameInput.value = '';
+                displayMessage(`Säljare "${sellerName}" tillagd! (Uppdateras live)`, 'success');
+            } catch (error) {
+                console.error("Fel vid tillägg av säljare:", error);
+                displayMessage(`FEL: Kunde inte registrera säljare. Kontrollera behörigheter. Fel: ${error.message}`, 'error');
+            }
+        });
+
+        /**
+         * Visar meddelanden till användaren (istället för alert())
+         */
+        function displayMessage(message, type) {
+            const container = document.getElementById('message-box');
+            container.classList.remove('hidden', 'bg-red-100', 'bg-green-100', 'text-red-700', 'text-green-700', 'bg-blue-100');
+            container.textContent = message;
+
+            if (type === 'success') {
+                container.classList.add('bg-green-100', 'text-green-700');
+            } else if (type === 'error') {
+                container.classList.add('bg-red-100', 'text-red-700');
+            } else {
+                 container.classList.add('bg-blue-100', 'text-blue-700');
+            }
+
+            setTimeout(() => {
+                container.classList.add('hidden');
+            }, 5000);
+        }
+
+        // Starta appen vid laddning
+        window.onload = initializeFirebase;
+    </script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f3f4f6;
+        }
+        .card {
+            background-color: white;
+            border-radius: 0.75rem; /* rounded-xl */
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+            padding: 1.5rem;
+        }
+    </style>
+</head>
+<body class="p-4 md:p-8">
+
+    <div id="message-box" class="hidden fixed top-4 right-4 p-4 rounded-lg font-medium shadow-lg z-50 transition duration-300"></div>
+
+    <div class="max-w-6xl mx-auto">
+        <h1 class="text-3xl font-bold text-gray-800 mb-6 flex items-center">
+            <i class="fa-solid fa-seedling text-green-600 mr-3"></i>
+            GrönVäx Säljstatistik Dashboard
+        </h1>
+        <p class="text-sm text-gray-500 mb-4" id="user-id-display">Användar-ID: Laddar...</p>
+
+        <!-- Status & System Info -->
+        <div class="bg-blue-100 text-blue-800 p-3 rounded-lg text-sm mb-6 font-semibold" id="status-message">
+            Laddar system...
+        </div>
+
+        <!-- Dashboard Översikt -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+            <div class="card bg-green-700 text-white">
+                <p class="text-sm font-semibold opacity-80">Total sålda stavar</p>
+                <p class="text-4xl font-bold mt-2" id="total-sales">0</p>
+                <p class="text-sm mt-3 opacity-90">Uppdateras live!</p>
+            </div>
+            <div class="card bg-yellow-600 text-white">
+                <p class="text-sm font-semibold opacity-80">Total förtjänst till kassan</p>
+                <p class="text-4xl font-bold mt-2" id="total-profit">0 kr</p>
+                <p class="text-sm mt-3 opacity-90">Baserat på 40 kr vinst/stav.</p>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+            <!-- Säljarlistan -->
+            <div class="lg:col-span-2 card">
+                <h2 class="text-xl font-semibold text-gray-700 mb-4 border-b pb-2">
+                    <i class="fa-solid fa-ranking-star mr-2 text-green-600"></i>
+                    Säljarnas Topplista
+                </h2>
+                <ul id="sellers-list" class="space-y-2">
+                    <!-- Säljare fylls i här av JavaScript -->
+                    <p class="text-center text-gray-500 py-8 italic">Laddar säljdata...</p>
+                </ul>
+            </div>
+
+            <!-- Formulär för Säljhantering -->
+            <div class="lg:col-span-1 space-y-6">
+                <!-- Lägg till Ny Säljare -->
+                <div class="card">
+                    <h2 class="text-xl font-semibold text-gray-700 mb-4 border-b pb-2">
+                        <i class="fa-solid fa-user-plus mr-2 text-green-600"></i>
+                        Lägg till ny säljare
+                    </h2>
+                    <form id="add-seller-form">
+                        <input type="text" id="seller-name-input" placeholder="Namn på säljare (t.ex. 'Lisa J')" required 
+                               class="w-full p-3 border border-gray-300 rounded-lg focus:ring-green-500 focus:border-green-500 mb-3">
+                        <button type="submit" class="w-full bg-green-600 text-white p-3 rounded-lg font-semibold hover:bg-green-700 transition duration-200">
+                            Registrera Säljare
+                        </button>
+                    </form>
+                </div>
+
+                <!-- Registrera Försäljning -->
+                <div class="card bg-green-50">
+                    <h2 class="text-xl font-semibold text-gray-700 mb-4 border-b border-green-200 pb-2">
+                        <i class="fa-solid fa-hand-holding-dollar mr-2 text-green-600"></i>
+                        Registrera Försäljning
+                    </h2>
+                    <!-- Formuläret används nu bara för fält, logiken kopplas via knappar -->
+                    <form id="sale-form">
+                        <select id="seller-id-select" required 
+                                class="w-full p-3 border border-gray-300 rounded-lg focus:ring-green-500 focus:border-green-500 mb-3 bg-white">
+                            <option value="" disabled selected>Välj säljare</option>
+                        </select>
+                        <input type="number" id="sale-units-input" placeholder="Antal stavar (st)" required min="1" 
+                               class="w-full p-3 border border-gray-300 rounded-lg focus:ring-green-500 focus:border-green-500 mb-3">
+                        
+                        <!-- Knappar för ADD och REMOVE -->
+                        <div class="flex space-x-3">
+                            <button type="button" id="remove-sale-btn" class="w-1/2 bg-red-600 text-white p-3 rounded-lg font-semibold hover:bg-red-700 transition duration-200">
+                                <i class="fa-solid fa-minus"></i> Ta bort Sälj
+                            </button>
+                            <button type="button" id="add-sale-btn" class="w-1/2 bg-green-800 text-white p-3 rounded-lg font-semibold hover:bg-green-900 transition duration-200">
+                                <i class="fa-solid fa-plus"></i> Lägg till Sälj
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
